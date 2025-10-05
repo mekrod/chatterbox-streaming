@@ -201,6 +201,7 @@ class ChatterboxTTS:
         s3gen_ref_dict = self.s3gen.embed_ref(s3gen_ref_wav, S3GEN_SR, device=self.device)
 
         # Speech cond prompt tokens
+        t3_cond_prompt_tokens = None
         if plen := self.t3.hp.speech_cond_prompt_len:
             s3_tokzr = self.s3gen.tokenizer
             t3_cond_prompt_tokens, _ = s3_tokzr.forward([ref_16k_wav[:self.ENC_COND_LEN]], max_len=plen)
@@ -217,6 +218,20 @@ class ChatterboxTTS:
         ).to(device=self.device)
         self.conds = Conditionals(t3_cond, s3gen_ref_dict)
 
+    def _tokenize(self, text: str, language_id: Optional[str] = None):
+        return self.tokenizer.text_to_tokens(text)
+
+    def _prepare_text_tokens(self, text: str, language_id: Optional[str] = None):
+        text = punc_norm(text)
+        text_tokens = self._tokenize(text, language_id=language_id).to(self.device)
+        text_tokens = torch.cat([text_tokens, text_tokens], dim=0)  # Need two seqs for CFG
+
+        sot = self.t3.hp.start_text_token
+        eot = self.t3.hp.stop_text_token
+        text_tokens = F.pad(text_tokens, (1, 0), value=sot)
+        text_tokens = F.pad(text_tokens, (0, 1), value=eot)
+        return text_tokens
+
     def generate(
         self,
         text,
@@ -224,6 +239,8 @@ class ChatterboxTTS:
         exaggeration=0.5,
         cfg_weight=0.5,
         temperature=0.8,
+        *,
+        language_id: Optional[str] = None,
     ):
         if audio_prompt_path:
             self.prepare_conditionals(audio_prompt_path, exaggeration=exaggeration)
@@ -240,14 +257,7 @@ class ChatterboxTTS:
             ).to(device=self.device)
 
         # Norm and tokenize text
-        text = punc_norm(text)
-        text_tokens = self.tokenizer.text_to_tokens(text).to(self.device)
-        text_tokens = torch.cat([text_tokens, text_tokens], dim=0)  # Need two seqs for CFG
-
-        sot = self.t3.hp.start_text_token
-        eot = self.t3.hp.stop_text_token
-        text_tokens = F.pad(text_tokens, (1, 0), value=sot)
-        text_tokens = F.pad(text_tokens, (0, 1), value=eot)
+        text_tokens = self._prepare_text_tokens(text, language_id=language_id)
 
         with torch.inference_mode():
             speech_tokens = self.t3.inference(
@@ -281,6 +291,9 @@ class ChatterboxTTS:
         temperature=0.8,
         cfg_weight=0.5,
         chunk_size=25,  # Number of tokens per chunk
+        top_p=0.8,
+        repetition_penalty=2.0,
+        min_p: Optional[float] = None,
     ) -> Generator[torch.Tensor, None, None]:
         """
         Streaming version of T3 inference that yields speech tokens in chunks
@@ -288,6 +301,10 @@ class ChatterboxTTS:
         from tqdm import tqdm
         import torch.nn.functional as F
         from transformers.generation.logits_process import TopPLogitsWarper, RepetitionPenaltyLogitsProcessor
+        try:
+            from transformers.generation.logits_process import MinPLogitsProcessor
+        except ImportError:  # pragma: no cover - older transformers versions
+            MinPLogitsProcessor = None
 
         # Validate inputs
         text_tokens = torch.atleast_2d(text_tokens).to(dtype=torch.long, device=self.device)
@@ -342,8 +359,17 @@ class ChatterboxTTS:
         chunk_buffer = []
 
         # Instantiate logits processors
-        top_p_warper = TopPLogitsWarper(top_p=0.8)
-        repetition_penalty_processor = RepetitionPenaltyLogitsProcessor(penalty=2.0)
+        top_p_warper = TopPLogitsWarper(top_p=top_p) if top_p is not None and top_p < 1.0 else None
+        repetition_penalty_processor = (
+            RepetitionPenaltyLogitsProcessor(penalty=repetition_penalty)
+            if repetition_penalty is not None and repetition_penalty != 1.0
+            else None
+        )
+        min_p_processor = (
+            MinPLogitsProcessor(min_p=min_p)
+            if min_p is not None and MinPLogitsProcessor is not None
+            else None
+        )
 
         # Initial forward pass
         output = self.t3.patched_model(
@@ -370,9 +396,13 @@ class ChatterboxTTS:
             if temperature != 1.0:
                 logits = logits / temperature
 
-            # Apply repetition penalty and top‑p filtering
-            logits = repetition_penalty_processor(generated_ids, logits)
-            logits = top_p_warper(None, logits)
+            # Apply sampling processors
+            if repetition_penalty_processor is not None:
+                logits = repetition_penalty_processor(generated_ids, logits)
+            if min_p_processor is not None:
+                logits = min_p_processor(generated_ids, logits)
+            if top_p_warper is not None:
+                logits = top_p_warper(generated_ids, logits)
 
             # Convert logits to probabilities and sample
             probs = torch.softmax(logits, dim=-1)
@@ -492,13 +522,19 @@ class ChatterboxTTS:
         cfg_weight: float = 0.5,
         temperature: float = 0.8,
         chunk_size: int = 25,  # Tokens per chunk
-        context_window = 50,
-        fade_duration=0.02,  # seconds to apply linear fade-in on each chunk
+        context_window: int = 50,
+        fade_duration: float = 0.02,  # seconds to apply linear fade-in on each chunk
         print_metrics: bool = True,
+        *,
+        language_id: Optional[str] = None,
+        max_new_tokens: int = 1000,
+        top_p: float = 0.8,
+        repetition_penalty: float = 2.0,
+        min_p: Optional[float] = None,
     ) -> Generator[Tuple[torch.Tensor, StreamingMetrics], None, None]:
         """
         Streaming version of generate that yields audio chunks as they are generated.
-        
+
         Args:
             text: Input text to synthesize
             audio_prompt_path: Optional path to reference audio for voice cloning
@@ -509,14 +545,19 @@ class ChatterboxTTS:
             context_window: The context passed for each chunk
             fade_duration: Seconds to apply linear fade-in on each chunk
             print_metrics: Whether to print RTF and latency metrics
-            
+            language_id: Optional language code for multilingual models
+            max_new_tokens: Maximum number of speech tokens to generate
+            top_p: Top-p nucleus sampling parameter
+            repetition_penalty: Penalty applied when a token repeats
+            min_p: Minimum probability threshold for candidate tokens
+
         Yields:
             Tuple of (audio_chunk, metrics) where audio_chunk is a torch.Tensor
             and metrics contains timing information
         """
         start_time = time.time()
         metrics = StreamingMetrics()
-        
+
         if audio_prompt_path:
             self.prepare_conditionals(audio_prompt_path, exaggeration=exaggeration)
         else:
@@ -532,41 +573,37 @@ class ChatterboxTTS:
             ).to(device=self.device)
 
         # Norm and tokenize text
-        text = punc_norm(text)
-        text_tokens = self.tokenizer.text_to_tokens(text).to(self.device)
-        text_tokens = torch.cat([text_tokens, text_tokens], dim=0)  # Need two seqs for CFG
-
-        sot = self.t3.hp.start_text_token
-        eot = self.t3.hp.stop_text_token
-        text_tokens = F.pad(text_tokens, (1, 0), value=sot)
-        text_tokens = F.pad(text_tokens, (0, 1), value=eot)
+        text_tokens = self._prepare_text_tokens(text, language_id=language_id)
 
         total_audio_length = 0.0
         all_tokens_processed = []  # Keep track of all tokens processed so far
-        
+
         with torch.inference_mode():
             # Stream speech tokens
             for token_chunk in self.inference_stream(
                 t3_cond=self.conds.t3,
                 text_tokens=text_tokens,
-                max_new_tokens=1000,
+                max_new_tokens=max_new_tokens,
                 temperature=temperature,
                 cfg_weight=cfg_weight,
                 chunk_size=chunk_size,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                min_p=min_p,
             ):
                 # Extract only the conditional batch
                 token_chunk = token_chunk[0]
-                
+
                 # Process each chunk immediately
                 audio_tensor, audio_duration, success = self._process_token_buffer(
-                    [token_chunk], all_tokens_processed, context_window, 
+                    [token_chunk], all_tokens_processed, context_window,
                     start_time, metrics, print_metrics, fade_duration
                 )
-                
+
                 if success:
                     total_audio_length += audio_duration
                     yield audio_tensor, metrics
-                
+
                 # Update all_tokens_processed with the new tokens
                 if len(all_tokens_processed) == 0:
                     all_tokens_processed = token_chunk

@@ -153,3 +153,25 @@ David Browne
 
 ## Support me
 Support this project on Ko-fi: https://ko-fi.com/davidbrowne17
+## Multilingual Streaming
+```python
+import torch
+from chatterbox import ChatterboxMultilingualTTS, SUPPORTED_LANGUAGES
+
+model = ChatterboxMultilingualTTS.from_pretrained(device="cuda")
+text = "Bonjour tout le monde !"
+lang = "fr"  # pick from SUPPORTED_LANGUAGES keys
+
+chunks = []
+for audio_chunk, metrics in model.generate_stream(
+    text,
+    language_id=lang,
+    chunk_size=20,
+    top_p=1.0,
+    min_p=0.05,
+    repetition_penalty=2.0,
+):
+    chunks.append(audio_chunk)
+
+full_audio = torch.cat(chunks, dim=-1)
+```
